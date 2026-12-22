@@ -28,15 +28,30 @@ fuzz_target!(|data: &[u8]| {
     // contract exposes through its public non-env functions.
     //
     // Invariant: contribution amount multiplied by max_members must not
-    // overflow i128. The contract enforces this; we verify the guard here.
+    // overflow i128. The contract enforces this with checked arithmetic; we
+    // mirror the same guard here so the fuzzer cannot trigger a panic.
     const MAX_MEMBERS: u32 = 20;
-    let total = amount.checked_mul(MAX_MEMBERS as i128);
-    // If overflow would occur, checked_mul returns None — the fuzzer should
-    // not be able to trigger a panic here.
-    let _ = total;
+    let total = match amount.checked_mul(MAX_MEMBERS as i128) {
+        Some(v) => v,
+        // Overflow is rejected by the contract; nothing further to check.
+        None => return,
+    };
 
-    // Boundary: member_idx modulo MAX_MEMBERS must always be in range.
-    let _safe_idx = member_idx % (MAX_MEMBERS as usize);
+    // Pot accumulation: the contract adds each contribution to the running
+    // pot using checked_add. Mirror that here and bail out on overflow.
+    let pot = match total.checked_add(amount) {
+        Some(v) => v,
+        None => return,
+    };
+    let _ = pot;
+
+    // Boundary: member index handling must be bounds-checked, never a bare
+    // modulo that could mask an out-of-range index. Reject invalid indices
+    // the same way the contract does.
+    if member_idx >= MAX_MEMBERS as usize {
+        return;
+    }
+    let _safe_idx = member_idx;
 
     // Timestamp wrapping: simulate a cycle interval of 7 days (604_800 s).
     const CYCLE_INTERVAL: u64 = 604_800;

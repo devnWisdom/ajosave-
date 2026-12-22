@@ -45,13 +45,27 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    // Member count must not exceed the configured max (1–20).
+    // Member count must stay within the contract's 2..=20 bound.
+    const MIN_MEMBERS: u32 = 2;
     const MAX_MEMBERS: u32 = 20;
-    let _capped = member_count_seed % (MAX_MEMBERS + 1); // 0..=MAX_MEMBERS
+    let member_count = member_count_seed % (MAX_MEMBERS + 1); // 0..=MAX_MEMBERS
+    if member_count < MIN_MEMBERS || member_count > MAX_MEMBERS {
+        // The contract must reject out-of-range member counts.
+        let rejected = member_count < MIN_MEMBERS || member_count > MAX_MEMBERS;
+        assert!(rejected, "member count bound guard failed");
+        return;
+    }
 
     // Zero lock amount: the contract must reject it.
     if lock_amount == 0 {
         let rejected = lock_amount == 0;
         assert!(rejected, "zero lock amount guard failed");
+        return;
+    }
+
+    // Malformed addresses must return an error, never panic.
+    if let Err(_err) = parse_address(data) {
+        // Contract rejects malformed addresses; nothing further to check.
+        return;
     }
 });

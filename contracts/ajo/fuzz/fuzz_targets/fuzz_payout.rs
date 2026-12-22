@@ -19,22 +19,27 @@ fuzz_target!(|data: &[u8]| {
     const CYCLE_INTERVAL: u64 = 604_800; // 7 days in seconds
 
     // Guard: cycle must be < max_members; otherwise payout should be a no-op.
+    // Reject out-of-range cycles without panicking.
     if current_cycle >= MAX_MEMBERS {
-        // Verify the boundary check without panicking.
-        assert!(
-            current_cycle >= MAX_MEMBERS,
-            "cycle overrun not detected"
-        );
         return;
     }
 
     // Guard: payout must not be triggered before the interval has elapsed.
     // last_payout_time = 0 (genesis), so payout is valid only if now >= interval.
+    // Use checked arithmetic so a timestamp near u64::MAX cannot wrap.
     let last_payout_time: u64 = 0;
-    let payout_due = now_ts >= last_payout_time.saturating_add(CYCLE_INTERVAL);
+    let payout_due = match last_payout_time.checked_add(CYCLE_INTERVAL) {
+        Some(due_at) => now_ts >= due_at,
+        None => false,
+    };
     let _ = payout_due;
 
     // Rotation index: (current_cycle + 1) % max_members must never overflow.
-    let next_cycle = (current_cycle + 1) % MAX_MEMBERS;
+    // Use checked arithmetic for cycle advancement; on overflow the payout
+    // must be rejected rather than wrapping.
+    let next_cycle = match current_cycle.checked_add(1) {
+        Some(advanced) => advanced % MAX_MEMBERS,
+        None => return,
+    };
     assert!(next_cycle < MAX_MEMBERS, "next_cycle out of bounds");
 });

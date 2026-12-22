@@ -87,6 +87,48 @@ pub enum Error {
     InvalidCycleInterval = 3,
     /// `pause` was not approved by enough multi-sig pause signers.
     InsufficientApprovals = 4,
+    /// An arithmetic operation (add/sub/mul) overflowed or underflowed.
+    ArithmeticOverflow = 5,
+    /// A member index or cycle index is out of range.
+    InvalidIndex = 6,
+    /// The circle has not been initialized.
+    NotInitialized = 7,
+    /// The circle is already completed.
+    CircleCompleted = 8,
+    /// The circle has not started yet.
+    CircleNotStarted = 9,
+    /// The payout time has not been reached.
+    PayoutTimeNotReached = 10,
+    /// The payout amount transferred did not match the expected pot.
+    PayoutAmountMismatch = 11,
+    /// The supplied contribution amount does not equal the required amount.
+    InvalidContributionAmount = 12,
+    /// The caller is not a member of the circle.
+    NotAMember = 13,
+    /// The member is suspended.
+    MemberSuspended = 14,
+    /// The member has already contributed for the current cycle.
+    AlreadyContributed = 15,
+    /// The circle is already full.
+    CircleFull = 16,
+    /// The member has already joined.
+    AlreadyMember = 17,
+    /// The circle has already started.
+    CircleAlreadyStarted = 18,
+    /// The payout order is invalid (wrong length, out of range, or duplicate).
+    InvalidPayoutOrder = 19,
+    /// The payout recipient index is invalid.
+    InvalidRecipient = 20,
+    /// The token issuer does not match the expected issuer.
+    InvalidTokenIssuerMismatch = 21,
+    /// A payout is already in progress (reentrancy guard).
+    PayoutInProgress = 22,
+    /// The payout requires multi-sig approval.
+    MultisigApprovalRequired = 23,
+    /// The member is not suspended.
+    MemberNotSuspended = 24,
+    /// The circle is not initialized with a valid configuration.
+    InvalidConfiguration = 25,
 }
 
 // ─── Storage keys ─────────────────────────────────────────────────────────────
@@ -339,22 +381,49 @@ impl AjoContract {
         }
         member.require_auth();
 
-        let max_members: u32 = env.storage().instance().get(&DataKey::MaxMembers).expect("not initialized");
-        let mut members: Vec<Address> = env.storage().instance().get(&DataKey::Members).expect("not initialized");
-        let current_cycle: u32 = env.storage().instance().get(&DataKey::CurrentCycle).expect("not initialized");
+        let max_members: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxMembers)
+            .ok_or(Error::NotInitialized)?;
+        let mut members: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Members)
+            .ok_or(Error::NotInitialized)?;
+        let current_cycle: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::CurrentCycle)
+            .ok_or(Error::NotInitialized)?;
 
         if current_cycle > 0 {
-            panic!("circle already started");
+            return Err(Error::CircleAlreadyStarted);
         }
         if members.len() >= max_members {
-            panic!("circle is full");
+            return Err(Error::CircleFull);
         }
         if members.contains(&member) {
-            panic!("already a member");
+            return Err(Error::AlreadyMember);
         }
 
-        let token: Address = env.storage().instance().get(&DataKey::Token).expect("not initialized");
-        let amount: i128 = env.storage().instance().get(&DataKey::ContributionAmount).expect("not initialized");
+        let token: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Token)
+            .ok_or(Error::NotInitialized)?;
+        let amount: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ContributionAmount)
+            .ok_or(Error::NotInitialized)?;
+        if amount <= 0 {
+            return Err(Error::InvalidContributionAmount);
+        }
+        // Ensure the pot remains representable for the configured circle size.
+        if amount.checked_mul(max_members as i128).is_none() {
+            return Err(Error::ArithmeticOverflow);
+        }
 
         let token_client = token::Client::new(&env, &token);
         token_client.transfer(&member, &env.current_contract_address(), &amount);
@@ -369,8 +438,12 @@ impl AjoContract {
         env.storage().instance().set(&DataKey::Members, &members);
 
         if members.len() == max_members {
-            let interval: u64 = env.storage().instance().get(&DataKey::CycleIntervalSecs).expect("not initialized");
-            let next_payout = Self::schedule_after(&env, interval);
+            let interval: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::CycleIntervalSecs)
+                .ok_or(Error::NotInitialized)?;
+            let next_payout = Self::schedule_after(&env, interval)?;
             env.storage().instance().set(&DataKey::CurrentCycle, &1u32);
             env.storage().instance().set(&DataKey::NextPayoutTime, &next_payout);
             env.events().publish((Symbol::new(&env, "circle_started"),), (max_members, amount));
@@ -397,31 +470,47 @@ impl AjoContract {
         }
         member.require_auth();
 
-        let required: i128 = env.storage().instance().get(&DataKey::ContributionAmount).expect("not initialized");
-        if amount != required {
-            panic!("contribution amount must equal required amount");
+        let required: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ContributionAmount)
+            .ok_or(Error::NotInitialized)?;
+        if amount != required || amount <= 0 {
+            return Err(Error::InvalidContributionAmount);
         }
 
-        let current_cycle: u32 = env.storage().instance().get(&DataKey::CurrentCycle).expect("not initialized");
+        let current_cycle: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::CurrentCycle)
+            .ok_or(Error::NotInitialized)?;
         if current_cycle == 0 {
-            panic!("circle not started yet");
+            return Err(Error::CircleNotStarted);
         }
 
-        let members: Vec<Address> = env.storage().instance().get(&DataKey::Members).expect("not initialized");
+        let members: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Members)
+            .ok_or(Error::NotInitialized)?;
         if !members.contains(&member) {
-            panic!("not a member");
+            return Err(Error::NotAMember);
         }
         // Packed per-member record (issue #447): one read covers the
         // suspension flag and the duplicate-contribution guard.
         let mut stats = Self::member_stats(&env, &member);
         if stats.suspended {
-            panic!("member is suspended");
+            return Err(Error::MemberSuspended);
         }
         if stats.last_cycle == current_cycle {
-            panic!("already contributed this cycle");
+            return Err(Error::AlreadyContributed);
         }
 
-        let token: Address = env.storage().instance().get(&DataKey::Token).expect("not initialized");
+        let token: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Token)
+            .ok_or(Error::NotInitialized)?;
 
         // ── Issue #245: validate token issuer ────────────────────────────────
         // Compare the token contract's current admin (issuer) against the
@@ -431,24 +520,34 @@ impl AjoContract {
             .storage()
             .instance()
             .get(&DataKey::ExpectedIssuer)
-            .expect("not initialized");
+            .ok_or(Error::NotInitialized)?;
         let actual_issuer = token::StellarAssetClient::new(&env, &token).admin();
         if actual_issuer != expected_issuer {
-            panic!("InvalidTokenIssuer");
+            return Err(Error::InvalidTokenIssuer);
         }
 
         let token_client = token::Client::new(&env, &token);
         token_client.transfer(&member, &env.current_contract_address(), &amount);
 
-        let next_payout_time: u64 = env.storage().instance().get(&DataKey::NextPayoutTime).expect("not initialized");
+        let next_payout_time: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextPayoutTime)
+            .ok_or(Error::NotInitialized)?;
         let is_on_time = env.ledger().timestamp() < next_payout_time;
 
         // Single packed write (issue #447): counters, last_cycle and
         // reputation are updated together.
         if is_on_time {
-            stats.on_time_contributions += 1;
+            stats.on_time_contributions = stats
+                .on_time_contributions
+                .checked_add(1)
+                .ok_or(Error::ArithmeticOverflow)?;
         }
-        stats.total_contributions += 1;
+        stats.total_contributions = stats
+            .total_contributions
+            .checked_add(1)
+            .ok_or(Error::ArithmeticOverflow)?;
         stats.last_cycle = current_cycle;
         stats.reputation = Self::compute_reputation(&stats);
         Self::store_member_stats(&env, &member, &stats);
@@ -524,30 +623,61 @@ impl AjoContract {
         // ─── Reentrancy guard ─────────────────────────────────────────────────
         let locked: bool = env.storage().instance().get(&DataKey::PayoutLock).unwrap_or(false);
         if locked {
-            panic!("payout already in progress");
+            return Err(Error::PayoutInProgress);
         }
         env.storage().instance().set(&DataKey::PayoutLock, &true);
 
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).expect("not initialized");
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
         admin.require_auth();
 
         let completed: bool = env.storage().instance().get(&DataKey::Completed).unwrap_or(false);
         if completed {
-            panic!("circle already completed");
+            env.storage().instance().set(&DataKey::PayoutLock, &false);
+            return Err(Error::CircleCompleted);
         }
 
-        let current_cycle: u32 = env.storage().instance().get(&DataKey::CurrentCycle).expect("not initialized");
+        let current_cycle: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::CurrentCycle)
+            .ok_or(Error::NotInitialized)?;
         if current_cycle == 0 {
-            panic!("circle not started");
+            env.storage().instance().set(&DataKey::PayoutLock, &false);
+            return Err(Error::CircleNotStarted);
         }
 
-        let next_payout_time: u64 = env.storage().instance().get(&DataKey::NextPayoutTime).expect("not initialized");
+        let next_payout_time: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextPayoutTime)
+            .ok_or(Error::NotInitialized)?;
         if env.ledger().timestamp() < next_payout_time {
-            panic!("payout time not reached");
+            env.storage().instance().set(&DataKey::PayoutLock, &false);
+            return Err(Error::PayoutTimeNotReached);
         }
 
-        let members: Vec<Address> = env.storage().instance().get(&DataKey::Members).expect("not initialized");
-        let max_members: u32 = env.storage().instance().get(&DataKey::MaxMembers).expect("not initialized");
+        let members: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Members)
+            .ok_or(Error::NotInitialized)?;
+        let max_members: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxMembers)
+            .ok_or(Error::NotInitialized)?;
+        if max_members == 0 || members.len() != max_members {
+            env.storage().instance().set(&DataKey::PayoutLock, &false);
+            return Err(Error::InvalidConfiguration);
+        }
+        if current_cycle > max_members {
+            env.storage().instance().set(&DataKey::PayoutLock, &false);
+            return Err(Error::InvalidIndex);
+        }
 
         for m in members.iter() {
             // Packed per-member record (issue #447) is the contribution flag.
@@ -576,14 +706,36 @@ impl AjoContract {
             }
         };
 
-        let recipient_idx = payout_order.get(current_cycle - 1).expect("invalid cycle");
-        let recipient = members.get(recipient_idx).expect("invalid member index");
+        if payout_order.len() != max_members {
+            env.storage().instance().set(&DataKey::PayoutLock, &false);
+            return Err(Error::InvalidPayoutOrder);
+        }
 
-        let token: Address = env.storage().instance().get(&DataKey::Token).expect("not initialized");
-        let contribution: i128 = env.storage().instance().get(&DataKey::ContributionAmount).expect("not initialized");
+        let order_pos = current_cycle.checked_sub(1).ok_or(Error::InvalidIndex)?;
+        let recipient_idx = payout_order.get(order_pos).ok_or(Error::InvalidIndex)?;
+        if recipient_idx >= max_members {
+            env.storage().instance().set(&DataKey::PayoutLock, &false);
+            return Err(Error::InvalidRecipient);
+        }
+        let recipient = members.get(recipient_idx).ok_or(Error::InvalidRecipient)?;
+
+        let token: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Token)
+            .ok_or(Error::NotInitialized)?;
+        let contribution: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ContributionAmount)
+            .ok_or(Error::NotInitialized)?;
+        if contribution <= 0 {
+            env.storage().instance().set(&DataKey::PayoutLock, &false);
+            return Err(Error::InvalidContributionAmount);
+        }
         let pot = contribution
             .checked_mul(max_members as i128)
-            .expect("pot overflow");
+            .ok_or(Error::ArithmeticOverflow)?;
         Self::enforce_payout_multisig(&env, current_cycle, pot);
 
         // ─── Effects before external call ─────────────────────────────────────
@@ -593,21 +745,35 @@ impl AjoContract {
             Self::clear_temp_contributions(&env, &members, max_members);
             for member in members.iter() {
                 let mut stats = Self::member_stats(&env, &member);
-                stats.circles_completed += 1;
+                stats.circles_completed = stats
+                    .circles_completed
+                    .checked_add(1)
+                    .ok_or(Error::ArithmeticOverflow)?;
                 Self::store_member_stats(&env, &member, &stats);
                 Self::update_reputation(&env, &member);
             }
         } else {
-            let interval: u64 = env.storage().instance().get(&DataKey::CycleIntervalSecs).expect("not initialized");
-            env.storage().instance().set(&DataKey::CurrentCycle, &(current_cycle + 1));
-            env.storage().instance().set(&DataKey::NextPayoutTime, &Self::schedule_after(&env, interval));
+            let interval: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::CycleIntervalSecs)
+                .ok_or(Error::NotInitialized)?;
+            let next_cycle = current_cycle.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+            let next_payout = Self::schedule_after(&env, interval)?;
+            env.storage().instance().set(&DataKey::CurrentCycle, &next_cycle);
+            env.storage().instance().set(&DataKey::NextPayoutTime, &next_payout);
         }
 
         // ─── Interaction ──────────────────────────────────────────────────────
         let token_client = token::Client::new(&env, &token);
         let balance_before = token_client.balance(&recipient);
         token_client.transfer(&env.current_contract_address(), &recipient, &pot);
-        if token_client.balance(&recipient) - balance_before != pot {
+        let balance_after = token_client.balance(&recipient);
+        let received = balance_after
+            .checked_sub(balance_before)
+            .ok_or(Error::ArithmeticOverflow)?;
+        if received != pot {
+            env.storage().instance().set(&DataKey::PayoutLock, &false);
             return Err(Error::PayoutAmountMismatch);
         }
 
@@ -666,9 +832,9 @@ impl AjoContract {
         };
         let circles_completed: u32 = stats.circles_completed;
 
-        // On-time rate: 0-70 points
+        // On-time rate: 0-70 points. Use u64 to avoid overflow on large counters.
         let on_time_score = if total > 0 {
-            (on_time * 70) / total
+            ((on_time as u64).saturating_mul(70) / total as u64) as u32
         } else {
             0
         };
@@ -677,10 +843,10 @@ impl AjoContract {
         let circles_score = if circles_completed >= 10 {
             30
         } else {
-            circles_completed * 3
+            circles_completed.saturating_mul(3)
         };
 
-        on_time_score + circles_score
+        on_time_score.saturating_add(circles_score)
     }
 
     /// Read-only: get reputation score for a member (0-100)
@@ -1049,12 +1215,14 @@ impl AjoContract {
             let amount: i128 = env.storage().instance().get(&DataKey::ContributionAmount).expect("not initialized");
             let members: Vec<Address> = env.storage().instance().get(&DataKey::Members).unwrap_or(Vec::new(&env));
             for m in members.iter() {
-                if Self::get_temp_contribution(&env, &m, current_cycle) {
-                    expected = expected.checked_add(amount).expect("expected overflow");
+                let paid = Self::member_stats(&env, &m).last_cycle == current_cycle
+                    || Self::get_temp_contribution(&env, &m, current_cycle);
+                if paid {
+                    expected = expected.saturating_add(amount);
                 }
             }
         }
-        (expected, actual, actual - expected)
+        (expected, actual, actual.saturating_sub(expected))
     }
 
     pub fn get_members(env: Env) -> Vec<Address> {
@@ -1421,11 +1589,11 @@ impl AjoContract {
     /// Set contribution status in temporary storage (expires when circle completes)
     /// This reduces ledger footprint compared to instance storage.
     /// Overflow-safe `now + interval` (issue #48).
-    fn schedule_after(env: &Env, interval: u64) -> u64 {
+    fn schedule_after(env: &Env, interval: u64) -> Result<u64, Error> {
         env.ledger()
             .timestamp()
             .checked_add(interval)
-            .expect("next payout time overflow")
+            .ok_or(Error::ArithmeticOverflow)
     }
 
     fn set_temp_contribution(env: &Env, member: &Address, cycle: u32, contributed: bool) {

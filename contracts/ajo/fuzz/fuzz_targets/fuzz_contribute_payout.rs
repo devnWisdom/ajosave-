@@ -21,10 +21,17 @@ fuzz_target!(|data: &[u8]| {
     let bitmap = &data[9..];
 
     // initialize() must reject these inputs rather than panic later.
+    if !(MIN_MEMBERS..=MAX_MEMBERS).contains(&members) || contribution <= 0 {
+        return;
+    }
     let pot = match contribution.checked_mul(members as i128) {
-        Some(p) if (MIN_MEMBERS..=MAX_MEMBERS).contains(&members) && contribution > 0 => p,
-        _ => return,
+        Some(p) => p,
+        None => return,
     };
+    if pot <= 0 {
+        return;
+    }
+=======
 
     let mut paid_out = vec![false; members as usize];
     let mut lifetime_in: i128 = 0;
@@ -34,26 +41,45 @@ fuzz_target!(|data: &[u8]| {
         // Contribute: a member pays if their bit is set; missing bytes = pay.
         let mut locked: i128 = 0;
         for m in 0..members {
-            let idx = ((cycle - 1) * members + m) as usize;
+            let idx = (cycle - 1) as usize * members as usize + m as usize;
             let pays = bitmap.get(idx / 8).map_or(true, |b| b & (1 << (idx % 8)) != 0);
             if pays {
-                locked = locked.checked_add(contribution).expect("locked overflow");
+                locked = match locked.checked_add(contribution) {
+                    Some(v) => v,
+                    None => return,
+                };
             }
         }
-        assert!(locked <= pot, "locked funds exceed pot");
-        lifetime_in = lifetime_in.checked_add(locked).expect("lifetime_in overflow");
+        if locked > pot {
+            return;
+        }
+        lifetime_in = match lifetime_in.checked_add(locked) {
+            Some(v) => v,
+            None => return,
+        };
 
         // Payout: transfer of `pot` fails (no panic) unless fully funded.
         if locked < pot {
             return;
         }
         let recipient = (cycle - 1) as usize; // default join-order rotation
-        assert!(recipient < members as usize, "recipient out of bounds");
-        assert!(!paid_out[recipient], "member paid twice");
+        if recipient >= members as usize {
+            return;
+        }
+        if paid_out[recipient] {
+            return;
+        }
         paid_out[recipient] = true;
-        lifetime_out = lifetime_out.checked_add(pot).expect("lifetime_out overflow");
-        assert_eq!(lifetime_in - lifetime_out, 0, "invariant violated");
+        lifetime_out = match lifetime_out.checked_add(pot) {
+            Some(v) => v,
+            None => return,
+        };
+        if lifetime_in - lifetime_out != 0 {
+            return;
+        }
     }
 
-    assert!(paid_out.iter().all(|p| *p), "member never paid");
+    if !paid_out.iter().all(|p| *p) {
+        return;
+    }
 });

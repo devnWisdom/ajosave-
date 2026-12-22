@@ -35,10 +35,17 @@ fuzz_target!(|data: &[u8]| {
                 continue;
             }
             let recipient = (current_cycle - 1) as usize;
-            assert!(recipient < joined.len(), "recipient index out of bounds");
+            assert!(
+                recipient < joined.len() && recipient < paid.len(),
+                "recipient index out of bounds"
+            );
             assert!(!paid[recipient], "member paid twice");
             paid[recipient] = true;
             if current_cycle >= max_members {
+                assert!(
+                    paid.iter().all(|p| *p),
+                    "circle completed before all members were paid"
+                );
                 completed = true;
             } else {
                 current_cycle = current_cycle.checked_add(1).expect("cycle overflow");
